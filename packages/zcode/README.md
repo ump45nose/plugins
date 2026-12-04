@@ -59,6 +59,18 @@ over Anthropic's Messages API. Provider id: `zcode`.
     when it is a UUID, else as a UUID made from it, so the vendor sees
     only ZCode's format; with none, a UUID made from the device. The same
     id is `metadata.user_id`'s `session_id`, as in ZCode's requests.
+- **ZCode: Z.ai China (国内) GLM Coding Plan**
+  - ZCode's China sign-in (国内, ZCode 3.18 and later): zcode.z.ai opens
+    the same flow with `zai_cn`, and the browser signs in at
+    `zchat.z.ai`. It is an account apart from chat.z.ai's, even with the
+    same email or phone number.
+  - Its plans are the BigModel account's that ZCode links to it by phone
+    number: the plugin takes that account's `zcode-api-key` (or a team
+    seat's) and sends requests to `open.bigmodel.cn/api/anthropic`, as the
+    BigModel sign-in does.
+  - With no BigModel account linked, it uses ZCode's Start Plan; with no
+    Start Plan either, it says so and to subscribe at
+    bigmodel.cn/glm-coding with the same phone number.
 - **ZCode: a team's GLM Coding Plan**
   - For an account with a plan of its own and a seat on a team's plan
     (#285). The sign-ins above take the account's own plan, as ZCode does
@@ -73,7 +85,10 @@ over Anthropic's Messages API. Provider id: `zcode`.
     models and allowance. Plain models spend the team plan; trial entries
     spend the personal gift, with no fallback to the team on refusal.
 - **ZCode app's sign-in**
-  - Uses the account the ZCode app on this computer is signed in to. For
+  - Uses the account the ZCode app on this computer is signed in to, its
+    China sign-in too: then the plan's key is read with the BigModel
+    account ZCode linked to it, only while that link is the signed-in
+    account's. For
     every request it reads ZCode's own credentials (`~/.zcode/v2`), so it
     follows ZCode as it signs in again, renews its session or switches to a
     team's plan, but only while ZCode is signed in to that same account.
@@ -81,6 +96,15 @@ over Anthropic's Messages API. Provider id: `zcode`.
     what it saved when it was added; when that session has run out, it
     asks to be signed in again. It never sends one account's requests with
     another's credentials: to use both, add the app's sign-in once for each.
+  - ZCode 3.18 locks its credentials with a key it keeps in the system's
+    keychain ("ZCode Credential Encryption"). The plugin reads that key
+    only while you add this sign-in, once, so your system may ask you to
+    allow it then. The key is kept with the sign-in, and nothing else (a
+    request, the model list, the usage card, the daily check-in) reads
+    the keychain again. If you deny the prompt, the sign-in says so and
+    nothing asks again until you add it again. A sign-in added before
+    this, or moved from magpie's built-in, uses what it saved; its card
+    says to add the sign-in again to follow ZCode.
 - **GLM Coding Plan API key**
   - Paste a key (`<id>.<secret>`) and say which site it is from.
   - A key reaches the GLM Coding Plan alone. ZCode's gift plans (the
@@ -102,7 +126,9 @@ In OpenCode's `auth.json` (magpie: `plugin-auth.json`), under `zcode`:
 - **A pasted key** is kept as an `api` entry, with the site in `metadata`.
 
 The plugin never writes ZCode's own credential store. It reads it only for
-the ZCode app's sign-in (`refresh` then holds `"source": "zcode"`).
+the ZCode app's sign-in (`refresh` then holds `"source": "zcode"`, and
+`osKey`, ZCode 3.18's key as the keychain gave it when the sign-in was
+added).
 
 ## How requests are routed
 
@@ -117,7 +143,14 @@ the plans again on the next request:
   (`/api/biz/subscription/list`), its requests go to that plan. A model
   the account's gift plans also serve is listed again as
   `<model>-Trial`; asking that entry spends the gift (see below).
-- Otherwise they go to the gift plans.
+- Otherwise they go to the gift plans. A model the gift plans' balance
+  doesn't name (an agent left on GLM-5.2 while the gift serves only
+  GLM-5.3-Flash) would spend none of the free quota, so it is answered
+  with the models the balance names and not sent. The balance is the one
+  the model list read; a model it doesn't name has it read again first.
+  When the plan list can't be read, an account whose last read found no
+  plan stays on the gift plans rather than sending its key to the coding
+  plan's host, which bills a key with no plan pay-as-you-go.
 
 Every request carries the key as both `x-api-key` and
 `Authorization: Bearer`.
@@ -144,6 +177,14 @@ plan's own in-flight cap (3008/3009/3010) does not: such a request is asked
 again instead (see [A few at once](#a-few-at-once)). A stream's body is
 never read or buffered on the way.
 
+Since 0.1.58 the trial entries are marked free in the model list: they
+spend the gift, which costs nothing. magpie then reads a coding plan
+model's weekly or monthly limit (code 1310) as that model's, not the
+account's, so the account's `-Trial` entries are still asked while the
+plan's model rests (plugins#438). In magpie's pickers the trial entries
+carry the Free mark, and a routing group that prefers free models picks
+them first.
+
 **Free first.** Picking `-Trial` by hand keeps the choice the user's,
 but an agent that always asks the plain model never sees the gift.
 `freeFirst`, on by default since 0.1.42, turns the preference around:
@@ -156,6 +197,8 @@ options, just above Advanced (since 0.1.49). It is on by default; off
 keeps the plain models on the plan. The JSON below still works, and a
 `freeFirst: false` there keeps it off whatever the switch says. Turn it
 off for the whole plugin in magpie's Plugins › Options
+
+Since 0.1.59 a reply the gift answered says its model as the picker lists it (`GLM-5.3-Flash-Trial`), whether free first or a `-Trial` pick sent the request, so the Usage page, the sessions and the request log show which route spent the turn; a reply the coding plan answered, a free-first replay among them, keeps the plan's name.
 
 ```json
 { "freeFirst": false }
@@ -223,7 +266,12 @@ one of the three has been read to its end (or its agent went away), and
 is not sent to be refused. That covers what magpie's queue cannot see —
 a `maxConcurrency` raised past three, two magpie providers on one ZCode
 account, an older host. A request that has waited two minutes is answered
-here with a 429 that says it was not sent and why. Free first skips the
+here with a 429 that says it was not sent and why. Since 0.1.71 it also
+says what it waited behind, as the gate saw it then: how many of the
+account's requests held its slots and how long the oldest had been in
+flight, how many more were waiting, and, when the account is narrowed
+(below), for how much longer and why; a request that had been sent and
+refused before its wait says so (plugins#1572). Free first skips the
 gift while its account's gate is full, so the plain model goes to the
 coding plan rather than queueing.
 
@@ -251,18 +299,50 @@ already refused needs; when both are on, the 405 hold's answer wins.
 refuses past three in flight: 0.1.55 drew 24 refusals in it, this version
 none.
 
-## Two accounts at once
+Some accounts are served fewer than three at a time (plugins#438: one
+account, one agent, refused at two in flight). Since 0.1.58 a request
+refused again at its 1s re-ask while others of the same account were in
+flight beside it narrows that account's gate to one fewer than were in
+flight, at least one, for five minutes, after which it is back to three.
+Such a refusal is this computer asking too much at once, which the
+narrowed gate now stops, so it counts toward no hold; up to 0.1.57 those
+refusals armed the hold at about five requests a minute, and armed it
+again within a minute of its end. A request refused again alone, nothing
+else of its account in flight, still counts as before: someone else holds
+the slots. An account whose slots are taken elsewhere is narrowed to one
+within a few refusals and then refused alone, so the firewall hold still
+comes before the 405.
 
-Three ZCode accounts used at once from one address can get the address
-refused with a 405, where two are served (01huadalang on Discord). So the
-plugin declares `maxAccounts` two, on the auth hook and as
-`magpie.maxAccounts` in its `package.json`: magpie sends requests to the
-first two accounts of the user's list only, and holds the others in
-reserve. One that runs out or fails rests, and the first in reserve takes
-its place until it is back. A user changes the number on the provider in
-magpie (Advanced → Accounts at once, or `magpie provider at-once zcode
-<n>`), 0 for every account at once. A magpie older than the one that
-reads it uses every account, as before.
+Since 0.1.64 the request that brought about such a narrowing is not
+failed either. Up to 0.1.63 it went back to magpie as a 429 after its
+re-asks, so two sessions on an account served one at a time showed a 429
+every time the narrowing ran out (JJLIN070414 on X), and with one account
+the agent was told it. Now it gives its slot back at once, without the 2s
+re-ask, and waits at the head of the queue until one of the account's
+other requests has ended, then is sent again, as ZCode's own client
+(its dynamic-workflow governor) cuts its cap and queues a capped request
+rather than failing it. The waits share the gate's two minutes, after
+which it is answered here with the queue's 429. A request refused alone,
+or free first's gift (which goes to the coding plan), is answered as
+before.
+
+## Every account, one address
+
+The plugin declares no `maxAccounts`, so magpie sends requests to every
+ZCode account of the user's: the routing chosen spreads them, and one
+that runs out or fails rests while the others go on. A user who wants
+fewer sets the number on the provider in magpie (Advanced → Accounts at
+once, or `magpie provider at-once zcode <n>`).
+
+What zcode.z.ai's firewall refuses an address for (405, for an hour or
+two) is too many Start Plan requests in flight from it at once, whichever
+accounts they are for. So besides each account's three, the Start Plan
+is sent at most six requests at a time from this computer over all its
+accounts; the rest wait their turn in the plugin, as an account's own do.
+Six is what two accounts sent when 0.1.40 to 0.1.67 declared
+`maxAccounts` two after a 405 with three (01huadalang on Discord), which
+held a user's other accounts in reserve. The coding plan, on another
+host, is held to none of it.
 
 ## The usage card
 
@@ -313,8 +393,12 @@ menu bar pass it over. The name is a fixed sentence magpie can
 translate; the count and the plan's own name are the display. Reading
 the card never claims one. A preview that fails, or lists nothing, adds
 no line at all, and a card that is an error keeps its error. Claim the
-plan in the ZCode app (open it once), or let the daily claim below do it;
-the next read shows it as an ordinary gift bucket.
+plan in the ZCode app (open it once); while ZCode asks its security check
+for a claim, the daily claim below posts none by default. The next
+read shows it as an ordinary gift bucket: its `-Trial` entry is listed and
+free first spends it. Until then a `-Trial` pick that finds no gift is
+refused with the held plan's name and "claim it in the ZCode app", not
+only "no active limited quota" (heduian and bg5eau on X, 11-14).
 
 ## The daily claim
 
@@ -326,20 +410,22 @@ polling with the feed alone, and the feed is gated on the client's
 version, so the plugin asks as the current client (3.17.2) sends — and
 posts each plan the feed offers to
 `POST /api/v1/zcode-plan/billing/claim` (`{"plan_id": …}`) with the
-account's ZCode session, as the app does. An answer of nothing to claim
-carries an `until` half an hour out, so magpie's loop asks again then,
-and again, all day while the feed names no plan — one GET, nothing
-posted: ZCode drops plans into the feed on its own schedule (a weekend
-banner starting at 19:00 Beijing, say), and one that arrives
-after the day's ask used to sit unclaimed past its short life. The
-other answers stand for the day — but an *ineligible* (code 1004, below)
-is read again in half an hour, as an inactive is: a claimed plan leaves
-the feed, so
-asking again half an hour later would find nothing and flip the card
-from "Checked in today" to "No check-in event now"; a captcha plan
-re-asked makes ZCode demand its captcha again; a done plan re-asked
-posts a claim ZCode already answered. So a second plan the same day,
-after one was claimed, is seen the next day. The answer is judged by
+account's ZCode session, as the app does. ZCode drops plans into the
+feed on its own schedule through the day (a weekend banner starting at
+19:00 Beijing, and another at 19:30, say), and one that arrives after the
+day's ask used to sit unclaimed past its short life. So an answer of
+nothing to claim, a claim, a done and an ineligible each carry an
+`until` half an hour out, and magpie's loop asks again then, all day —
+one GET of the feed each time. A recheck posts only plans the account
+has no answer for yet that day: a plan claimed, answered 1003 or held
+for the captcha is never posted again, so its captcha is not asked for
+again and no claim ZCode already answered is repeated. With nothing new
+after the day's claim, the answer is *done*: the card keeps "Checked in
+today" rather than "No check-in event now" (a claimed plan leaves the
+feed). An ineligible (code 1004, below) is posted again on the next
+recheck, as it may be offered later. The day's answers live in memory
+and end with the Beijing day: after a magpie restart, a plan still in
+the feed is posted once more and answers 1003, *done*. The answer is judged by
 the body's code, not the HTTP status:
 
 - nothing listed: *inactive* (ZCode answers an account with nothing to
@@ -349,11 +435,11 @@ the body's code, not the HTTP status:
 - code 1003 "target already exists" (HTTP 200): *done*, claimed before;
 - ZCode's own client config (`GET /api/v1/client/configs`, read at most
   every ten minutes) says whether a claim needs its security check
-  (`captcha.enabled`). While it does, which is so since 11-07, nothing is
-  posted: every plan answers *captcha*, "claim it in the ZCode app", since
-  a claim without the app's proof only spends one of ZCode's refusals. A
-  config that doesn't read answers *failed*, and nothing is posted then
-  either;
+  (`captcha.enabled`). By default, while it does, nothing is posted: every
+  plan answers *captcha*, "claim it in the ZCode app". With the optional
+  verification below, a guarded claim is posted only after a fresh
+  successful official SDK verification. A config that doesn't read
+  answers *failed*, and nothing is posted then either;
 - code 3007 "captcha verify failed": *captcha*, the plan is claimed in
   the ZCode app — the claim is gated on the Aliyun captcha the app's
   renderer answers, and a claim from outside the app is refused it
@@ -397,6 +483,38 @@ ZCode session has run out (it can't be renewed), sets aside a line named
 display: such an account reads no gift and lists no `-Trial` entries.
 Sign in again with ZCode to get them back. A gift read that fails
 otherwise is asked again a minute later, not ten.
+
+### Optional non-interactive claim verification (local integration)
+
+In Magpie's Plugins → Options for this plugin, set:
+
+```json
+{
+  "claimVerification": {
+    "enabled": true,
+    "relayURL": "http://127.0.0.1:18795",
+    "timeoutMs": 45000
+  }
+}
+```
+
+This is **off by default**. It requires Browser Relay connected to the
+local Chrome browser. `relayURL` must be a loopback HTTP address; the
+port defaults to 18795. `timeoutMs` (1,000–120,000; default 30,000)
+bounds the verification and claim run. A pending browser creation has
+its own ten-second limit so its late response can still be cleaned up;
+cleanup requests each have a separate 1.5-second limit. A cleanup failure
+returns an error and the receipt is not spent. No browser is opened unless an available plan requires
+verification. Each guarded claim uses a fresh scene instance in a local
+page, with no account credentials in the page. The official Aliyun SDK's
+non-interactive verification is the only verification attempted. If it
+requires interaction, the run stops with *captcha*; finish the claim in
+the ZCode app. SDK errors, timeout, or invalid configuration return
+*failed*, with no unverified claim. The successful SDK receipt is sent
+once to the original claim endpoint and never logged or saved by this
+plugin. The temporary page, tab and relay session are cleaned up on exit.
+Same-account concurrent check-ins share a single run. No screenshots,
+model calls, or synthetic browser input are used.
 
 ## Models
 
