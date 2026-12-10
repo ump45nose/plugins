@@ -56,7 +56,7 @@ function maxProcs() {
   return positiveTimeout(process.env.AGY_BRIDGE_MAX_PROCS, 16)
 }
 function maxActiveTurns() {
-  return positiveTimeout(process.env.AGY_BRIDGE_MAX_ACTIVE_TURNS, 4)
+  return positiveTimeout(process.env.AGY_BRIDGE_MAX_ACTIVE_TURNS, 16)
 }
 function nonNegativeTimeout(value, fallback) {
   if (value === undefined || value === null || value === "") return fallback
@@ -70,11 +70,11 @@ function spawnSpacingMs() {
 function detachedEvictMs() {
   return positiveTimeout(process.env.AGY_BRIDGE_DETACHED_EVICT_MS, 30_000)
 }
-const MAX_PARKED = 32
+const MAX_PARKED = 128
 const DEFAULT_PROC_START_TIMEOUT_MS = 60_000
 const TURN_TIMEOUT_MS = positiveTimeout(process.env.AGY_BRIDGE_TURN_TIMEOUT_MS, 5 * 60 * 1000)
 const TOOL_RESULT_TIMEOUT_MS = positiveTimeout(process.env.AGY_BRIDGE_TOOL_TIMEOUT_MS, 30 * 60 * 1000)
-const RESUME_TTL_MS = positiveTimeout(process.env.AGY_BRIDGE_RESUME_TTL_MS, 6 * 60 * 60 * 1000)
+const RESUME_TTL_MS = positiveTimeout(process.env.AGY_BRIDGE_RESUME_TTL_MS, 7 * 24 * 60 * 60 * 1000)
 // agy fails an ide-tools MCP call after a fixed three minutes. Answer before
 // that with a "still running" note; an identical repeat call waits for the
 // original result instead of reaching the client again.
@@ -111,7 +111,7 @@ const CONTINUATION_PROMPT_TEXT = "Continue from where you stopped. Do not repeat
 const MAX_OUTPUT_TOKEN_CONTINUATIONS = 3
 // agy writes the step row right before sending the MCP call or prompt result;
 // give SQLite a brief window in case the stdio side wins the race.
-const STEP_USAGE_SETTLE_MS = 120
+const STEP_USAGE_SETTLE_MS = 500
 const STEP_USAGE_POLL_MS = 15
 // Default off: agy keeps its own system prompt unless opted in. Set
 // AGY_BRIDGE_MINIMAL_AGENT=1 to drop agy's prompt components (~8,400 input
@@ -962,6 +962,7 @@ class Turn {
     this.emittedOutputTokens = 0
     this.modelStepCursor = null
     this.unclaimedModelSteps = []
+    this.missedModelSteps = 0
     this.stepUsageTrusted = false
     // Keep upstream objects untouched: response-window estimates are not a
     // separate, exact cost ledger for the accumulated ACP prompt usage.
@@ -975,6 +976,7 @@ class Turn {
 
   beginModelStepTracking(sessionId) {
     this.unclaimedModelSteps = []
+    this.missedModelSteps = 0
     const last = lastModelStep(sessionDbPath(sessionId))
     this.modelStepCursor = last
     this.stepUsageTrusted = last !== null
@@ -1000,9 +1002,16 @@ class Turn {
         this.modelStepCursor = step.idx
         this.unclaimedModelSteps.push(step)
       }
-      if (this.unclaimedModelSteps.length) return this.unclaimedModelSteps.shift()
+      if (this.unclaimedModelSteps.length) {
+        if (this.missedModelSteps > 0 && this.unclaimedModelSteps.length > 1) {
+          const drop = Math.min(this.missedModelSteps, this.unclaimedModelSteps.length - 1)
+          this.unclaimedModelSteps.splice(0, drop)
+          this.missedModelSteps -= drop
+        }
+        return this.unclaimedModelSteps.shift()
+      }
       if (poll >= maxPolls || Date.now() >= deadline) {
-        this.stepUsageTrusted = false
+        this.missedModelSteps++
         return null
       }
       await new Promise((resolve) => setTimeout(resolve, STEP_USAGE_POLL_MS))
@@ -1010,10 +1019,14 @@ class Turn {
   }
 
   registerResponse(body) {
-    const estimate = estimateInputTokens(body)
+    const rawEstimate = estimateInputTokens(body)
+    const estimate = Math.max(1, rawEstimate - (this.proc?.omittedHistoryTokens || 0))
+    const baseTokens = Math.max(0, estimateInputTokens({ system: body.system, tools: body.tools, messages: [] }) - 1)
+    const toolResultIds = new Set(extractToolResults(body).map((block) => block.tool_use_id))
     const pending = this.pendingPromptStep
     const step = {
-      body,
+      baseTokens,
+      toolResultIds,
       inputEstimate: estimate,
       estimateIndex: pending?.estimateIndex ?? this.stepInputEstimates.length,
       promptNumbers: pending?.promptNumbers || [],
@@ -1037,20 +1050,17 @@ class Turn {
     const step = this.currentResponse
     if (number > 1) {
       this.hasLatePrompt = true
-      const body = step?.body || { messages: this.baseHistory }
-      const history = this.proc.expectedMessages || body.messages || this.baseHistory
+      const history = this.proc.expectedMessages || this.baseHistory || []
       const content = step?.contentSnapshot?.() || []
-      const results = extractToolResults(body)
-      const alreadyInHistory = lateCalls?.length && lateCalls.every((call) =>
-        results.some((block) => block.tool_use_id === call.id))
-      const estimate = estimateInputTokens({
-        ...body,
+      const alreadyInHistory = lateCalls?.length && lateCalls.every((call) => step?.toolResultIds?.has(call.id))
+      const rawEstimate = (step?.baseTokens || 0) + estimateInputTokens({
         messages: [
           ...history,
           ...(content.length ? [{ role: "assistant", content }] : []),
           ...(alreadyInHistory ? [] : [{ role: "user", content: parts }]),
         ],
       })
+      const estimate = Math.max(1, rawEstimate - (this.proc?.omittedHistoryTokens || 0))
       if (step && !step.settled && !step.promptNumbers.length) {
         // This late prompt continues the newly registered HTTP step. Replace
         // its denominator entry rather than counting that model step twice.
@@ -1078,10 +1088,16 @@ class Turn {
     if (step.settled) return
     step.settled = true
     step.usage = usage
+    step.contentSnapshot = null
+    step.toolResultIds = null
     this.emittedOutputTokens = tokenCount(this.emittedOutputTokens + usage.output_tokens)
     if (!final) this.toolResponseCount++
     const total = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens
     const estimate = this.stepInputEstimates[step.estimateIndex] || step.inputEstimate
+    if (step.usageKind === "agy_model_call" && total > 0) {
+      this.proc.lastRecordedStepTotal = total
+      this.proc.lastRecordedStepEstimate = estimate
+    }
     if (calibrate && total > 0) {
       this.proc.inputTokenScale = Math.max(0.5, Math.min(1.5, total / estimate))
       this.proc.lastCacheRatio = Math.max(0, Math.min(1, usage.cache_read_input_tokens / total))
@@ -1286,6 +1302,9 @@ class Proc {
     // estimate used for tool-step responses that carry no exact usage.
     this.inputTokenScale = 1
     this.lastCacheRatio = 0
+    this.omittedHistoryTokens = 0
+    this.lastRecordedStepTotal = 0
+    this.lastRecordedStepEstimate = 0
     this.configOptions = []
     this.configMethodUnsupported = false
     this.currentSelectionKey = null
@@ -1972,6 +1991,12 @@ class Proc {
       this.turn = null
       if (!this.stopping && !this.retiring) park(this)
     }
+    if (this.dead || this.stopping) {
+      this.expectedMessages = null
+      this.unsentPrompt = null
+    }
+    turn.baseHistory = null
+    turn.currentResponse = null
   }
 
   abandonTurn(turn) {
@@ -2021,6 +2046,10 @@ class Proc {
     }
     for (const socket of this.watchers) socket.destroy()
     this.watchers.clear()
+    if (!this.turn || this.turn.finalized) {
+      this.expectedMessages = null
+      this.unsentPrompt = null
+    }
     const child = this.child
     if (child) {
       try { child.stdin?.end() } catch {}
@@ -3572,6 +3601,14 @@ const PROTOCOL_NOTICE_START_RE = new RegExp(
 const UNCLOSED_NOTICE_RE = new RegExp(
   `<\\/?(?:${NOTICE_TAG_NAMES}|task-notification|system-reminder)\\b`,
 )
+const CLAUDE_COMPACT_RE = /(?:Your task is to create a detailed summary of (?:the (?:RECENT portion of the )?conversation|this conversation)|Summarize the transcript inside <summary> tags)/
+
+function isCompactionTurn(body) {
+  for (const message of trailingMessages(body).messages) {
+    if (message.role === "user" && CLAUDE_COMPACT_RE.test(messageText(message))) return true
+  }
+  return false
+}
 
 // Forward complete protocol-generated context notices, Claude Code hook outputs,
 // and tool-companion blocks without turning arbitrary inline user instructions
@@ -3582,13 +3619,14 @@ function inspectToolTurn(results, body) {
   let out = results
   let userSteered = false
   const notices = []
+  const compactPrompts = []
   let seenResult = false
   let resultIndex = -1
   const stoppedByHookOrUser = out.some((item) => item.result?.isError &&
     /^(?:The user doesn't want to proceed with this tool use\.|User rejected tool use\b|Operation stopped by hook\b|Execution stopped by hook\b|Blocked by PreToolUse hook\b|Hook PreToolUse:\S+ denied\b|API Error: Request was aborted\.|\[Request interrupted by user\b)/.test(resultText(item.result).trim()))
   const userInterruption = /(?:The user sent (?:a new message while you were working|the following message)|The [^\r\n]+ plugin sent a message while you were working):/
   const nonUserSourceNotice = /^\[MESSAGE FROM NON-USER SOURCE - NOT USER INPUT\]\s*\n/
-  const skillCompanion = /^\s*(?:Base directory for this skill:|ARGUMENTS:|Skill arguments:) /
+  const skillCompanion = /^\s*(?:(?:Base directory for this skill:|ARGUMENTS:|Skill arguments:) |Skill \/?[^\s\r\n]+ is already loaded above; instructions unchanged\.\s*$)/
   const imageCompanion = /^\[Image(?: source)?: [^\r\n]+\]$/
   const toolLoadedCompanion = /^Tools? loaded\.(?:\n\[id:[^\]\n]+\])*$/
   const loopNotice = /^\[\d+ prior \/loop wakeups? found nothing actionable; loop is healthy\.\]$/
@@ -3686,6 +3724,8 @@ function inspectToolTurn(results, body) {
       } else if (!isNoise(rest)) {
         if ((hookOutput.test(rest) || claudeMetaFeedback.test(rest)) && !userInterruption.test(rest)) {
           notices.push(rest)
+        } else if (CLAUDE_COMPACT_RE.test(rest)) {
+          compactPrompts.push(text.trim())
         } else if (userSteered || stoppedByHookOrUser || notices.some((item) => hookStoppedContinuation.test(item))) {
           userSteered = true
         } else {
@@ -3694,9 +3734,12 @@ function inspectToolTurn(results, body) {
       }
     }
   }
-  const finalResults = notices.length
+  let finalResults = notices.length
     ? appendResultText(out, out.length - 1, `<system-reminder>\n${notices.join("\n\n")}\n</system-reminder>`)
     : out
+  for (const prompt of compactPrompts) {
+    finalResults = appendResultText(finalResults, finalResults.length - 1, prompt)
+  }
   return { results: finalResults, userSteered }
 }
 
@@ -3708,7 +3751,7 @@ function withContextNotices(results, body) {
 // an assistant message, and the user subsequently enters a new standalone user
 // message after the tool_result message, replay in a fresh session instead of
 // wedging the conversation with HTTP 400.
-function canReplayFollowUpAfterResults(body, rawResults) {
+function canReplayFollowUpAfterResults(body, rawResults, turn) {
   const { history, messages } = trailingMessages(body)
   let lastResultIndex = -1
   for (let i = 0; i < messages.length; i++) {
@@ -3718,7 +3761,21 @@ function canReplayFollowUpAfterResults(body, rawResults) {
       lastResultIndex = i
     }
   }
-  if (lastResultIndex < 0 || lastResultIndex >= messages.length - 1) return false
+  if (lastResultIndex < 0) return false
+  const resultBlocks = messages[lastResultIndex].content
+  const priorFailedCount = turn?.failedResultBlockCount
+  if (priorFailedCount != null && Array.isArray(resultBlocks) && resultBlocks.length > priorFailedCount) {
+    for (const block of resultBlocks.slice(priorFailedCount)) {
+      const rest = blockText(block).replace(CONTEXT_NOTICE_RE, "").replace(SYSTEM_REMINDER_RE, "")
+      if (UNCLOSED_NOTICE_RE.test(rest)) return false
+    }
+    for (const message of messages.slice(lastResultIndex + 1)) {
+      const rest = messageText(message).replace(CONTEXT_NOTICE_RE, "").replace(SYSTEM_REMINDER_RE, "")
+      if (UNCLOSED_NOTICE_RE.test(rest)) return false
+    }
+    return true
+  }
+  if (lastResultIndex >= messages.length - 1) return false
   const tail = messages.slice(lastResultIndex + 1)
   if (!tail.some((message) => message.role === "user")) return false
   try {
@@ -3936,7 +3993,9 @@ function responseUsage(proc, turn, step, content, result) {
   const estimate = turn.stepInputEstimates[step.estimateIndex] || step.inputEstimate
   const scale = Number.isFinite(proc.inputTokenScale) ? Math.max(0.5, Math.min(1.5, proc.inputTokenScale)) : 1
   let cacheRatio = Number.isFinite(proc.lastCacheRatio) ? Math.max(0, Math.min(1, proc.lastCacheRatio)) : 0
-  let input = Math.max(1, tokenCount(estimate * scale))
+  let input = proc.lastRecordedStepTotal > 0 && proc.lastRecordedStepEstimate > 0
+    ? Math.max(1, proc.lastRecordedStepTotal + tokenCount(Math.max(0, estimate - proc.lastRecordedStepEstimate) * scale))
+    : Math.max(1, tokenCount(estimate * scale))
   let write = 0
   if (final) {
     const sum = turn.stepInputEstimates.reduce((total, value) => total + value, 0)
@@ -3987,6 +4046,8 @@ function makeAnthropicStream(proc, turn, body, msgId, signal, step = turn.regist
   const encoder = new TextEncoder()
   const responseContent = []
   const forwardThinking = FORWARD_THINKING && body.thinking?.type !== "disabled"
+  const modelName = body.model
+  body = null
   let blockIndex = 0
   let open = null
   let pingTimer = null
@@ -4100,7 +4161,7 @@ function makeAnthropicStream(proc, turn, body, msgId, signal, step = turn.regist
             id: msgId,
             type: "message",
             role: "assistant",
-            model: body.model,
+            model: modelName,
             content: [],
             stop_reason: null,
             stop_sequence: null,
@@ -4357,10 +4418,11 @@ function streamResponse(proc, turn, body, signal) {
 
 async function beginTurn(proc, history, body, callerWorkDir, model, selection, options) {
   const reminder = outputFormatReminder(body)
-  const baseParts = proc.hasSentFirstTurn
-    ? renderContinuedTurnParts(body.messages.slice(history.length))
-    : renderInitialPromptParts(body, callerWorkDir, proc.instructionsInSession,
+  const isInitial = !proc.hasSentFirstTurn
+  const baseParts = isInitial
+    ? renderInitialPromptParts(body, callerWorkDir, proc.instructionsInSession,
       reminder.length ? promptTextBytes(reminder) + 2 : 0)
+    : renderContinuedTurnParts(body.messages.slice(history.length))
   const contentParts = mergePromptParts(baseParts, reminder)
   if (promptHasImage(contentParts) && !proc.supportsImages) {
     if (!proc.hasSentFirstTurn) {
@@ -4368,6 +4430,11 @@ async function beginTurn(proc, history, body, callerWorkDir, model, selection, o
       await proc.stop().catch(() => {})
     }
     throw new UnsupportedContent("image input with this agy ACP server; update to an image-capable agy version")
+  }
+  if (isInitial && history.length) {
+    const fullPromptTokens = estimateInputTokens({ messages: body.messages })
+    const sentPromptTokens = estimateInputTokens({ messages: [{ role: "user", content: baseParts }] })
+    proc.omittedHistoryTokens = Math.max(0, fullPromptTokens - sentPromptTokens)
   }
   return proc.startTurn(contentParts, body.messages, model, selection, options)
 }
@@ -4517,7 +4584,7 @@ export const AntigravityBridgePlugin = async (input) => {
             const instructions = sessionInstructions(body, callerWorkDir)
 
             try {
-              const tools = normalizeTools(body)
+              const tools = isCompactionTurn(body) ? [] : normalizeTools(body)
               for (const message of body.messages) {
                 if (message.role !== "assistant" || !Array.isArray(message.content)) continue
                 for (const block of message.content) {
@@ -4569,9 +4636,14 @@ export const AntigravityBridgePlugin = async (input) => {
                       results = inspected.results
                       if (inspected.userSteered) interrupted = true
                     } catch (error) {
-                      if (error instanceof UnsupportedContent && canReplayFollowUpAfterResults(body, rawResults)) {
+                      if (error instanceof UnsupportedContent && canReplayFollowUpAfterResults(body, rawResults, turn)) {
                         interrupted = true
                       } else {
+                        if (error instanceof UnsupportedContent && turn) {
+                          const lastResultMsg = [...trailingMessages(body).messages].reverse()
+                            .find((m) => m.role === "user" && Array.isArray(m.content) && m.content.some((b) => b?.type === "tool_result"))
+                          if (lastResultMsg) turn.failedResultBlockCount = lastResultMsg.content.length
+                        }
                         throw error
                       }
                     }

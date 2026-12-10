@@ -16,8 +16,8 @@ const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "agy-compat-test-"))
 const entry = new URL("../index.mjs", import.meta.url)
 let source = fs.readFileSync(entry, "utf8")
 source = source.replace(/from "(\.\/[^"\n]+)"/g, (_, target) => `from ${JSON.stringify(new URL(target, entry).href)}`)
-fs.writeFileSync(path.join(workspace, "bridge.mjs"), source + "\nexport { inspectToolTurn, matchToolResults, historyKey, allProcs, toolCalls, renderInitialPromptParts, withStateLock, execOnce, normalizeTools };\n")
-const { inspectToolTurn, matchToolResults, historyKey, allProcs, toolCalls, renderInitialPromptParts, withStateLock, execOnce, normalizeTools } = await import(pathToFileURL(path.join(workspace, "bridge.mjs")).href)
+fs.writeFileSync(path.join(workspace, "bridge.mjs"), source + "\nexport { inspectToolTurn, canReplayFollowUpAfterResults, matchToolResults, historyKey, allProcs, toolCalls, renderInitialPromptParts, withStateLock, execOnce, normalizeTools };\n")
+const { inspectToolTurn, canReplayFollowUpAfterResults, matchToolResults, historyKey, allProcs, toolCalls, renderInitialPromptParts, withStateLock, execOnce, normalizeTools } = await import(pathToFileURL(path.join(workspace, "bridge.mjs")).href)
 after(() => fs.rmSync(workspace, { recursive: true, force: true }))
 
 const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "aW1hZ2VB" } }
@@ -60,9 +60,14 @@ test("images and dimension notes belong to their preceding result in a batch", (
 test("a companion cannot attach to a different preceding tool", () => {
   const skill = result("call_skill", "Skill", "Launching skill: review")
   const read = result("call_read", "Read", "file text")
-  for (const text of ["ARGUMENTS: review", "Tool loaded.", "[Image: screenshot]"]) {
+  for (const text of ["ARGUMENTS: review", "Skill /review is already loaded above; instructions unchanged.\n", "Tool loaded.", "[Image: screenshot]"]) {
     assert.throws(() => inspectToolTurn([skill, read], bodyFor([skill.block, read.block, { type: "text", text }])), /text beside a live tool_result/)
   }
+  const dedup = "Skill /codexhost-delegation is already loaded above; instructions unchanged.\n"
+  const { results } = inspectToolTurn([skill], bodyFor([skill.block, { type: "text", text: dedup }]))
+  assert.deepEqual(results[0].result.content.map(part => part.text), ["Launching skill: review", dedup])
+  const turn = { failedResultBlockCount: 2 }
+  assert.equal(canReplayFollowUpAfterResults(bodyFor([read.block, { type: "text", text: "bad" }, { type: "text", text: "继续\n" }]), [read], turn), true)
 })
 
 test("a partial ID rename maps by full history without discarding the live ID anchor", () => {
